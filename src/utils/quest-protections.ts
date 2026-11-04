@@ -161,6 +161,15 @@ export function restoreProtectionsSync(pin: string): string | null {
 
 /**
  * Call GET_PROPERTY and return parsed protections.
+ *
+ * `proximityClose` comes from `dumpsys vrpowermanager`, not GET_PROPERTY.
+ * GET_PROPERTY's `set_proximity_close` follows the effective mount state, not
+ * the override: it reads true over a correct restore (virtual proximity
+ * DISABLED) whenever the headset counts as worn, and false over the
+ * forced-FAR lock (Quest 3, 2026-10-18 and 2026-11-04). "Virtual proximity
+ * state" says who is in charge: DISABLED = the sensor (normal), CLOSE =
+ * stay-awake's override, FAR = forced not-worn. Without that line (an OS that
+ * lacks the service) GET_PROPERTY is all we have.
  */
 export async function getQuestProtections(): Promise<QuestProtections> {
   const result = await execCommandFull("adb", adbArgs(
@@ -168,7 +177,11 @@ export async function getQuestProtections(): Promise<QuestProtections> {
     "--uri", "content://com.oculus.rc",
     "--method", "GET_PROPERTY",
   ));
-  return parseQuestProtections(result.stdout);
+  const props = parseQuestProtections(result.stdout);
+  const power = await execCommandFull("adb", adbArgs("shell", "dumpsys", "vrpowermanager"));
+  const virtual = power.stdout.match(/Virtual proximity state:\s*(\w+)/)?.[1];
+  if (virtual) props.proximityClose = virtual === "DISABLED";
+  return props;
 }
 
 /**
