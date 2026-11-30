@@ -308,7 +308,7 @@ cli.command(
       });
   },
   async (argv) => {
-    const info = await ensureDaemon({ port: argv.port as number | undefined, device: argv.device as string | undefined, host: argv.host as string | undefined });
+    const info = await ensureDaemon({ port: argv.port as number | undefined, device: argv.device as string | undefined, host: argv.host as string | undefined, enablingStayAwake: true });
 
     // Enable stay-awake
     const result = await daemonFetch(info, '/stay-awake/enable', {
@@ -365,7 +365,8 @@ cli.command(
   },
   async (argv) => {
     if (argv.status) {
-      await stayAwakeStatus();
+      const resolved = await resolveDevice(argv.device as string | undefined);
+      await stayAwakeStatus(resolved.serial);
       return;
     }
     if (argv.off) {
@@ -383,7 +384,8 @@ cli.command(
         console.log('Stay-awake off via daemon');
       } else {
         try {
-          await stayAwakeOff(argv.pin as string | undefined);
+          const resolved = await resolveDevice(argv.device as string | undefined);
+          await stayAwakeOff(resolved.serial, argv.pin as string | undefined);
         } catch (error) {
           console.error('Failed to turn stay-awake off:', (error as Error).message);
           process.exit(1);
@@ -400,6 +402,7 @@ cli.command(
       idleTimeout: argv.idleTimeout as number | undefined,
       lowBattery: argv.lowBattery as number | undefined,
       unpluggedTimeout: argv.unpluggedTimeout as number | undefined,
+      enablingStayAwake: true,
     });
     const result = await daemonFetch(info, '/stay-awake/enable', {
       body: { pin: argv.pin },
@@ -444,6 +447,7 @@ cli.command(
       port: argv.port as number | undefined,
       device: argv.device as string | undefined,
       host: argv.host as string | undefined,
+      enablingStayAwake: true,
     });
 
     console.log(`Deploying: ${apkPath}`);

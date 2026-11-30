@@ -9,7 +9,9 @@
  */
 
 import { checkADBPath, getBatteryInfo, formatBatteryInfo, adbArgs, type BatteryInfo } from '../utils/adb.js';
-import { loadPin, loadConfig } from '../utils/config.js';
+import { loadPin, loadConfig, tryLoadPin } from '../utils/config.js';
+import { StayAwakeManager } from '../daemon/stay-awake-manager.js';
+import { describeRestoreMarker } from '../utils/restore-marker.js';
 import { execCommand } from '../utils/exec.js';
 import { spawn, ChildProcess } from 'child_process';
 import * as fs from 'fs';
@@ -23,6 +25,7 @@ import {
   getQuestProtections,
   restoreProtectionsSync,
   formatQuestProtections,
+  getStayOnWhilePluggedIn,
 } from '../utils/quest-protections.js';
 
 // Re-export for tests
@@ -31,25 +34,27 @@ export { type QuestProtections, buildSetPropertyArgs, parseQuestProtections };
 /**
  * Accumulate how long the headset has been unplugged, across battery polls.
  *
- * Each poll either adds the elapsed interval (while `not charging`) or resets
- * the counter to zero (while `charging`/`fast charging`). A brief unplug that
- * returns to charging before the grace window elapses therefore clears itself,
- * so a cable bump or PD renegotiation doesn't end the session.
- *
- * @param accumulatedMs - unplugged time accumulated so far
- * @param state - current battery charge state
- * @param intervalMs - time since the previous poll
- * @returns the new accumulated unplugged time
+ * Each poll either adds the elapsed interval (no charger attached) or resets
+ * the counter to zero (charger attached, even if the battery is draining on
+ * it; the low-battery exit covers that). A brief unplug that returns before
+ * the grace window elapses therefore clears itself, so a cable bump or PD
+ * renegotiation doesn't end the session.
  */
 export function trackUnpluggedDuration(
   accumulatedMs: number,
-  state: BatteryInfo['state'],
+  plugged: boolean,
   intervalMs: number,
 ): number {
-  if (state === 'not charging') {
-    return accumulatedMs + intervalMs;
-  }
-  return 0;
+  return plugged ? 0 : accumulatedMs + intervalMs;
+}
+
+/**
+ * Low-battery exit. Fires on level alone, plugged in or not: a Quest on host
+ * USB under load reports a charger while it drains, and went flat that way
+ * with stay-awake on (2026-11-28).
+ */
+export function shouldExitOnLowBattery(battery: BatteryInfo, lowBattery: number): boolean {
+  return battery.level <= lowBattery;
 }
 
 /**
@@ -77,45 +82,34 @@ async function wakeScreen(): Promise<void> {
 }
 
 /**
- * Show current Quest protection status
+ * Show current Quest protection status, stay_on_while_plugged_in, and any
+ * pending restore marker. Expects the adb target set to `serial`'s address.
  */
-export async function stayAwakeStatus(): Promise<void> {
+export async function stayAwakeStatus(serial: string): Promise<void> {
   checkADBPath();
   const props = await getQuestProtections();
   console.log('Quest protections:');
   console.log(formatQuestProtections(props));
+  console.log(`  stay_on_while_plugged_in: ${(await getStayOnWhilePluggedIn()) ?? '(unset)'}`);
+  console.log(`Restore marker: ${describeRestoreMarker(serial)}`);
 }
 
 /**
- * Manually turn stay-awake off (restore all Quest protections).
- *
- * Prints the readback and throws if the protections are still off — it used to
- * print "Stay-awake off:" directly above a readout showing all four still off,
- * and exit 0.
+ * Manually turn stay-awake off (restore all Quest protections, the recorded
+ * stay_on value, and clear the restore marker). Throws, after printing the
+ * readback, when the protections are still off.
  */
-export async function stayAwakeOff(cliPin?: string): Promise<void> {
+export async function stayAwakeOff(serial: string, cliPin?: string): Promise<void> {
   checkADBPath();
-  const pin = loadPin(cliPin);
-  // GET_PROPERTY is the authority; a SET_PROPERTY rejection only matters when
-  // the readback shows the restore did not take.
-  let setError: string | null = null;
+  let failure: Error | null = null;
   try {
-    await setQuestProtections(pin, true);
+    await new StayAwakeManager(serial).turnOff(tryLoadPin(cliPin) ?? undefined);
   } catch (error) {
-    setError = (error as Error).message;
+    failure = error as Error;
   }
-  const props = await getQuestProtections();
-  const stillOff = (Object.keys(props) as (keyof QuestProtections)[]).filter((k) => !props[k]);
   console.log('Quest protections:');
-  console.log(formatQuestProtections(props));
-  if (stillOff.length > 0) {
-    throw new Error(
-      (setError ?? 'SET_PROPERTY reported success but GET_PROPERTY disagrees') +
-      `. These protections are still off: ${stillOff.join(', ')}. The headset is ` +
-      `still in test mode and will not sleep.`,
-    );
-  }
-  console.log('Stay-awake off — guardian, dialogs, autosleep, proximity on');
+  console.log(formatQuestProtections(await getQuestProtections()));
+  if (failure) throw failure;
 }
 
 /**
@@ -338,14 +332,14 @@ export async function stayAwakeCommand(
       }
       lastReportedBucket = currentBucket;
 
-      if (battery.level <= lowBattery && battery.state === 'not charging') {
+      if (shouldExitOnLowBattery(battery, lowBattery)) {
         console.log(`\nBattery critically low (${battery.level}%), exiting to preserve battery...`);
         cleanup();
         return;
       }
 
       // Exit on a sustained unplug (a brief unplug under the grace window is forgiven).
-      unpluggedMs = trackUnpluggedDuration(unpluggedMs, battery.state, BATTERY_POLL_MS);
+      unpluggedMs = trackUnpluggedDuration(unpluggedMs, battery.plugged, BATTERY_POLL_MS);
       if (shouldExitOnUnplug(unpluggedMs, unpluggedTimeout)) {
         console.log(`\nUnplugged for ${Math.round(unpluggedMs / 1000)}s, exiting to preserve battery...`);
         cleanup();

@@ -197,3 +197,24 @@ export function formatQuestProtections(props: QuestProtections): string {
   ];
   return lines.join("\n");
 }
+
+/**
+ * Read `settings global stay_on_while_plugged_in` (null if unset/unreadable).
+ *
+ * quest-dev records it before turnOn() and puts it back on restore, in case
+ * Meta's disable_autosleep path changes it without resetting it. See the
+ * restore marker (utils/restore-marker.ts).
+ */
+export async function getStayOnWhilePluggedIn(): Promise<string | null> {
+  const r = await execCommandFull("adb", adbArgs("shell", "settings", "get", "global", "stay_on_while_plugged_in"));
+  const value = r.stdout.trim();
+  return r.code === 0 && value !== "" && value !== "null" ? value : null;
+}
+
+/** Put back a recorded stay_on_while_plugged_in. The only settings write quest-dev makes. */
+export async function setStayOnWhilePluggedIn(value: string): Promise<void> {
+  const r = await execCommandFull("adb", adbArgs("shell", "settings", "put", "global", "stay_on_while_plugged_in", value));
+  if (r.code !== 0) {
+    throw new Error(`settings put stay_on_while_plugged_in failed: adb exited ${r.code}: ${r.stderr.trim()}`);
+  }
+}

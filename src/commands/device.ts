@@ -7,6 +7,7 @@ import { discoverDaemon } from '../daemon/client.js';
 import { loadDevices, saveDevices, setAlias, removeAlias } from '../utils/devices.js';
 import { readSerial, getBatteryInfo, formatBatteryInfo, setAdbDevice, type BatteryInfo } from '../utils/adb.js';
 import { execCommand } from '../utils/exec.js';
+import { describeRestoreMarker } from '../utils/restore-marker.js';
 
 export interface DeviceInfo {
   alias: string | undefined;
@@ -17,6 +18,8 @@ export interface DeviceInfo {
   castPort: number | null;
   stayAwake: boolean;
   battery: string | null;
+  /** Pending restore marker (see utils/restore-marker.ts), or 'none'. */
+  restoreMarker: string;
 }
 
 /** Pure: assemble a DeviceInfo from resolved identity + optional daemon record
@@ -35,6 +38,7 @@ export function buildDeviceInfo(
     castPort: record?.castPort ?? null,
     stayAwake: record !== null,
     battery: battery ? formatBatteryInfo(battery) : null,
+    restoreMarker: describeRestoreMarker(resolved.serial),
   };
 }
 
@@ -78,4 +82,5 @@ export async function deviceInfo(ref: string | undefined, json: boolean): Promis
   console.log(`castPort:   ${info.castPort ?? '(not running)'}`);
   console.log(`stayAwake:  ${info.stayAwake}`);
   console.log(`battery:    ${info.battery ?? '(unknown)'}`);
+  console.log(`restore:    ${info.restoreMarker}`);
 }

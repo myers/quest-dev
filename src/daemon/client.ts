@@ -174,6 +174,8 @@ export interface EnsureDaemonOptions {
   idleTimeout?: number;
   lowBattery?: number;
   unpluggedTimeout?: number;
+  /** The caller turns stay-awake on next, so skip the stale-marker restore. */
+  enablingStayAwake?: boolean;
 }
 
 /**
@@ -225,7 +227,7 @@ async function stopDaemonAndWait(info: DaemonRecord): Promise<void> {
  */
 export async function ensureDaemon(opts: EnsureDaemonOptions = {}): Promise<DaemonRecord> {
   const cliBuild = getBuildId();
-  const { address, serial } = await resolveDeviceFull(opts.device);
+  const { address, serial } = await resolveDeviceFull(opts.device, { restoreStale: !opts.enablingStayAwake });
 
   let existing = discoverDaemon(serial);
   if (existing) {

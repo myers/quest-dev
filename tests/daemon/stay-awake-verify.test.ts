@@ -6,18 +6,26 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 const setQuestProtections = vi.fn();
 const getQuestProtections = vi.fn();
 
-const restoreProtectionsSync = vi.fn();
+const getStayOnWhilePluggedIn = vi.fn();
+const setStayOnWhilePluggedIn = vi.fn();
 
 vi.mock('../../src/utils/quest-protections.js', () => ({
   setQuestProtections,
   getQuestProtections,
-  restoreProtectionsSync,
+  getStayOnWhilePluggedIn,
+  setStayOnWhilePluggedIn,
   buildSetPropertyArgs: () => [],
   formatQuestProtections: () => '',
 }));
 vi.mock('../../src/utils/exec.js', () => ({ execCommand: vi.fn() }));
 
-const { StayAwakeManager } = await import('../../src/daemon/stay-awake-manager.js');
+const { StayAwakeManager, restoreIfStale } = await import('../../src/daemon/stay-awake-manager.js');
+const { readRestoreMarker, writeRestoreMarker, restoreMarkerPath } = await import('../../src/utils/restore-marker.js');
+import { mkdtempSync, rmSync, existsSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
+import { spawnSync } from 'child_process';
+import { afterEach } from 'vitest';
 
 const allOff = { guardian: false, dialogs: false, autosleep: false, proximityClose: false };
 
@@ -60,7 +68,6 @@ describe('StayAwakeManager.turnOff', () => {
   beforeEach(() => {
     setQuestProtections.mockReset().mockResolvedValue(undefined);
     getQuestProtections.mockReset();
-    restoreProtectionsSync.mockReset().mockReturnValue(null);
   });
 
   it('throws when GET_PROPERTY still reports protections off', async () => {
@@ -130,22 +137,94 @@ describe('StayAwakeManager.turnOff', () => {
   });
 });
 
-describe('StayAwakeManager.cleanupSync', () => {
+// Restore marker: the record that survives an unclean exit (2026-11-29: a
+// SIGKILLed daemon left a Quest in test mode and it drained to 0% on a charger).
+describe('restore marker', () => {
+  const SERIAL = '2G0YC1ZF7V0HP1';
+  let dir: string;
+  let saved: string | undefined;
+  // A PID that has certainly exited.
+  const deadPid = spawnSync('true').pid!;
+
   beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'qd-marker-'));
+    saved = process.env.XDG_STATE_HOME;
+    process.env.XDG_STATE_HOME = dir;
     setQuestProtections.mockReset().mockResolvedValue(undefined);
-    getQuestProtections.mockReset().mockResolvedValue(allOff);
-    restoreProtectionsSync.mockReset().mockReturnValue(null);
+    getQuestProtections.mockReset();
+    getStayOnWhilePluggedIn.mockReset().mockResolvedValue('0');
+    setStayOnWhilePluggedIn.mockReset().mockResolvedValue(undefined);
+  });
+  afterEach(() => {
+    if (saved === undefined) delete process.env.XDG_STATE_HOME; else process.env.XDG_STATE_HOME = saved;
+    rmSync(dir, { recursive: true, force: true });
   });
 
-  it('reports a rejected restore instead of exiting quietly', async () => {
-    restoreProtectionsSync.mockReturnValue('PIN verification failed');
-    const errors: string[] = [];
-    const spy = vi.spyOn(console, 'error').mockImplementation((m) => { errors.push(String(m)); });
-    const m = new StayAwakeManager();
+  it('turnOn leaves a marker that an unclean exit cannot clear', async () => {
+    getQuestProtections.mockResolvedValue(allOff);
+    await new StayAwakeManager(SERIAL).turnOn('1234');
+    // SIGKILL here: no cleanup code runs, the marker is all that's left.
+    const marker = readRestoreMarker(SERIAL);
+    expect(marker).toMatchObject({ serial: SERIAL, pid: process.pid, pin: '1234', stayOnWhilePluggedIn: '0' });
+    expect(restoreMarkerPath(SERIAL).startsWith(join(dir, 'quest-dev'))).toBe(true);
+  });
+
+  it('keeps the original stay_on value across a re-apply', async () => {
+    getQuestProtections.mockResolvedValue(allOff);
+    const m = new StayAwakeManager(SERIAL);
     await m.turnOn('1234');
-    m.cleanupSync();
+    getStayOnWhilePluggedIn.mockResolvedValue('15');
+    await m.turnOn('1234');
+    expect(readRestoreMarker(SERIAL)?.stayOnWhilePluggedIn).toBe('0');
+  });
+
+  it('shutdown cleanup against a missing device keeps the marker', async () => {
+    getQuestProtections.mockResolvedValue(allOff);
+    const m = new StayAwakeManager(SERIAL);
+    await m.turnOn('1234');
+    setQuestProtections.mockRejectedValue(new Error('adb: device not found'));
+    getQuestProtections.mockRejectedValue(new Error('adb: device not found'));
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    await m.cleanup();
     spy.mockRestore();
-    expect(errors.join(' ')).toMatch(/PIN verification failed/);
-    expect(m.isEnabled).toBe(true);
+    expect(readRestoreMarker(SERIAL)).not.toBeNull();
+  });
+
+  it('the next connection restores protections and stay_on, then deletes the marker', async () => {
+    writeRestoreMarker({ serial: SERIAL, pid: deadPid, pin: '4321', stayOnWhilePluggedIn: '0', createdAt: 't' });
+    getQuestProtections.mockResolvedValue(allOn);
+    getStayOnWhilePluggedIn.mockResolvedValueOnce('15').mockResolvedValue('0');
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    expect(await restoreIfStale(SERIAL)).toBe('restored');
+    spy.mockRestore();
+    expect(setQuestProtections).toHaveBeenCalledWith('4321', true);
+    expect(setStayOnWhilePluggedIn).toHaveBeenCalledWith('0');
+    expect(existsSync(restoreMarkerPath(SERIAL))).toBe(false);
+  });
+
+  it('a failed restore keeps the marker', async () => {
+    writeRestoreMarker({ serial: SERIAL, pid: deadPid, pin: '4321', stayOnWhilePluggedIn: '0', createdAt: 't' });
+    setQuestProtections.mockRejectedValue(new Error('SET_PROPERTY rejected: PIN verification failed'));
+    getQuestProtections.mockResolvedValue(allOff);
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    expect(await restoreIfStale(SERIAL)).toBe('failed');
+    spy.mockRestore();
+    expect(readRestoreMarker(SERIAL)).not.toBeNull();
+  });
+
+  it('keeps the marker when stay_on does not read back', async () => {
+    writeRestoreMarker({ serial: SERIAL, pid: deadPid, pin: '4321', stayOnWhilePluggedIn: '0', createdAt: 't' });
+    getQuestProtections.mockResolvedValue(allOn);
+    getStayOnWhilePluggedIn.mockResolvedValue('15');
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    expect(await restoreIfStale(SERIAL)).toBe('failed');
+    spy.mockRestore();
+    expect(readRestoreMarker(SERIAL)).not.toBeNull();
+  });
+
+  it('leaves a marker alone while its owner lives', async () => {
+    writeRestoreMarker({ serial: SERIAL, pid: process.pid, pin: '4321', stayOnWhilePluggedIn: '0', createdAt: 't' });
+    expect(await restoreIfStale(SERIAL)).toBe('held');
+    expect(setQuestProtections).not.toHaveBeenCalled();
   });
 });

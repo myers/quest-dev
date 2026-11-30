@@ -78,25 +78,19 @@ describe('buildSetPropertyArgs', () => {
 });
 
 describe('trackUnpluggedDuration', () => {
-  it('accumulates elapsed time while not charging', () => {
-    expect(trackUnpluggedDuration(0, 'not charging', 60000)).toBe(60000);
-    expect(trackUnpluggedDuration(60000, 'not charging', 60000)).toBe(120000);
+  it('accumulates elapsed time while unplugged', () => {
+    expect(trackUnpluggedDuration(0, false, 60000)).toBe(60000);
+    expect(trackUnpluggedDuration(60000, false, 60000)).toBe(120000);
   });
 
-  it('resets to zero when charging', () => {
-    expect(trackUnpluggedDuration(120000, 'charging', 60000)).toBe(0);
-  });
-
-  it('resets to zero when fast charging', () => {
-    expect(trackUnpluggedDuration(120000, 'fast charging', 60000)).toBe(0);
+  it('resets to zero while a charger is attached, even if the battery drains', () => {
+    expect(trackUnpluggedDuration(120000, true, 60000)).toBe(0);
   });
 
   it('forgives a brief unplug that returns to charging (counter clears)', () => {
-    // unplug for one poll...
-    let acc = trackUnpluggedDuration(0, 'not charging', 60000);
+    let acc = trackUnpluggedDuration(0, false, 60000);
     expect(acc).toBe(60000);
-    // ...then plugged back in before the grace window elapses
-    acc = trackUnpluggedDuration(acc, 'charging', 60000);
+    acc = trackUnpluggedDuration(acc, true, 60000);
     expect(acc).toBe(0);
   });
 });

@@ -6,7 +6,7 @@ describe('buildDeviceInfo', () => {
     const info = buildDeviceInfo(
       { address: '127.0.0.1:5555', serial: 'S1', alias: 'quest3' },
       { pid: 9, port: 40001, serial: 'S1', address: '127.0.0.1:5555', cdpPort: 9230, castPort: 41001, startedAt: 't' },
-      { level: 80, state: 'charging' },
+      { level: 80, state: 'charging', plugged: true },
     );
     expect(info).toMatchObject({
       alias: 'quest3', serial: 'S1', address: '127.0.0.1:5555',

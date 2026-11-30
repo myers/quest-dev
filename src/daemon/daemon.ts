@@ -6,7 +6,7 @@
 
 import { getBatteryInfo, setAdbDevice } from "../utils/adb.js";
 import { loadConfig } from "../utils/config.js";
-import { trackUnpluggedDuration, shouldExitOnUnplug } from "../commands/stay-awake.js";
+import { trackUnpluggedDuration, shouldExitOnUnplug, shouldExitOnLowBattery } from "../commands/stay-awake.js";
 import { verbose } from "../utils/verbose.js";
 import { cdpPortForSerial } from "../utils/device-id.js";
 import { StayAwakeManager } from "./stay-awake-manager.js";
@@ -44,7 +44,7 @@ export async function startDaemon(opts: StartDaemonOptions): Promise<void> {
 
   const cdpPort = cdpPortForSerial(serial);
 
-  const stayAwake = new StayAwakeManager();
+  const stayAwake = new StayAwakeManager(serial);
   const logcat = new LogcatManager(serial);
   const castManager = new CastManager(address);
 
@@ -82,7 +82,7 @@ export async function startDaemon(opts: StartDaemonOptions): Promise<void> {
           verbose(`Battery: ${battery.level}% ${battery.state}`);
           lastReportedBucket = currentBucket;
         }
-        if (battery.level <= lowBattery && battery.state === "not charging") {
+        if (shouldExitOnLowBattery(battery, lowBattery)) {
           console.log(
             `Battery critically low (${battery.level}%), shutting down daemon...`,
           );
@@ -91,15 +91,17 @@ export async function startDaemon(opts: StartDaemonOptions): Promise<void> {
         }
 
         // Exit on a sustained unplug (a brief unplug under the grace window is forgiven).
-        unpluggedMs = trackUnpluggedDuration(unpluggedMs, battery.state, BATTERY_POLL_MS);
+        unpluggedMs = trackUnpluggedDuration(unpluggedMs, battery.plugged, BATTERY_POLL_MS);
         if (shouldExitOnUnplug(unpluggedMs, unpluggedTimeout)) {
           console.log(
             `Unplugged for ${Math.round(unpluggedMs / 1000)}s, shutting down daemon...`,
           );
           shutdown();
         }
-      } catch {
-        // Device might be unavailable
+      } catch (error) {
+        // Device might be unavailable. If it never comes back, the restore
+        // marker left by turnOn() makes the next connection restore it.
+        verbose(`Battery poll failed: ${(error as Error).message}`);
       }
     }, BATTERY_POLL_MS);
   };
@@ -120,7 +122,7 @@ export async function startDaemon(opts: StartDaemonOptions): Promise<void> {
     castManager.cleanup();
 
     // Restore stay-awake
-    stayAwake.cleanupSync();
+    await stayAwake.cleanup();
 
     // Stop logcat
     logcat.cleanup();

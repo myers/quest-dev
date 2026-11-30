@@ -618,7 +618,11 @@ export async function checkQuestAwake(): Promise<void> {
 
 export interface BatteryInfo {
   level: number;
+  /** What the battery is doing, from dumpsys `status:`. A plugged-in Quest
+   * under load reads `not charging` here: it is draining. */
   state: 'fast charging' | 'charging' | 'not charging';
+  /** A charger is attached (AC/USB/wireless/dock), whatever the battery does. */
+  plugged: boolean;
 }
 
 /** Read the device's stable hardware serial (ro.serialno) for the given
@@ -642,41 +646,34 @@ export async function getBatteryInfo(): Promise<BatteryInfo> {
   if (result.code !== 0) {
     throw new Error('Failed to get battery status');
   }
+  return parseBatteryInfo(result.stdout);
+}
 
-  let level = 0;
-  let acPowered = false;
-  let usbPowered = false;
-  let maxChargingCurrent = 0;
+/**
+ * Parse `dumpsys battery`. The charging state comes from `status:`
+ * (BatteryManager: 2 = charging, 5 = full), not from the powered flags: a
+ * Quest on host USB under load reports `USB powered: true` while it drains.
+ */
+export function parseBatteryInfo(stdout: string): BatteryInfo {
+  const field = (name: string) => stdout.match(new RegExp(`^\\s*${name}: (.*)$`, 'm'))?.[1].trim();
+  const level = parseInt(field('level') ?? '0', 10);
+  const status = parseInt(field('status') ?? '1', 10);
+  const plugged = ['AC', 'USB', 'Wireless', 'Dock'].some((k) => field(`${k} powered`) === 'true');
+  const maxChargingCurrent = parseInt(field('Max charging current') ?? '0', 10);
 
-  const lines = result.stdout.split('\n');
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (trimmed.startsWith('level: ')) {
-      level = parseInt(trimmed.substring(7), 10);
-    } else if (trimmed.startsWith('AC powered: ')) {
-      acPowered = trimmed.substring(12) === 'true';
-    } else if (trimmed.startsWith('USB powered: ')) {
-      usbPowered = trimmed.substring(13) === 'true';
-    } else if (trimmed.startsWith('Max charging current: ')) {
-      maxChargingCurrent = parseInt(trimmed.substring(22), 10);
-    }
-  }
-
-  let state: BatteryInfo['state'];
-  if (acPowered || usbPowered) {
+  let state: BatteryInfo['state'] = 'not charging';
+  if (status === 2 || status === 5) {
     state = maxChargingCurrent > 2000000 ? 'fast charging' : 'charging';
-  } else {
-    state = 'not charging';
   }
-
-  return { level, state };
+  return { level, state, plugged };
 }
 
 /**
  * Format battery info as a human-readable string
  */
 export function formatBatteryInfo(info: BatteryInfo): string {
-  return `${info.level}% ${info.state}`;
+  const note = info.plugged && info.state === 'not charging' ? ' (plugged in)' : '';
+  return `${info.level}% ${info.state}${note}`;
 }
 
 // --- ADB health check ---

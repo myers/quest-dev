@@ -4,7 +4,8 @@
  * alias lookup, adb connect, and serial read.
  */
 import { execCommand } from '../utils/exec.js';
-import { readSerial } from '../utils/adb.js';
+import { readSerial, setAdbDevice } from '../utils/adb.js';
+import { restoreIfStale } from './stay-awake-manager.js';
 import { loadDevices, lookupRef } from '../utils/devices.js';
 import { loadConfig } from '../utils/config.js';
 
@@ -52,8 +53,16 @@ export interface ResolvedDevice {
   alias: string | undefined;
 }
 
-/** Full resolution: ref selection → alias lookup → connect → serial read. */
-export async function resolveDevice(cliDevice?: string): Promise<ResolvedDevice> {
+/**
+ * Full resolution: ref selection → alias lookup → connect → serial read →
+ * restore a headset a dead process left in test mode (unless the caller is
+ * about to turn stay-awake on anyway: `restoreStale: false`). Sets the adb
+ * target to the resolved address.
+ */
+export async function resolveDevice(
+  cliDevice?: string,
+  opts: { restoreStale?: boolean } = {},
+): Promise<ResolvedDevice> {
   const connected = await listConnected();
   const ref = selectRef(
     cliDevice,
@@ -67,5 +76,9 @@ export async function resolveDevice(cliDevice?: string): Promise<ResolvedDevice>
     try { await execCommand('adb', ['connect', address]); } catch { /* fall through to serial read */ }
   }
   const serial = await readSerial(address);
+  if (opts.restoreStale ?? true) {
+    setAdbDevice(address);
+    await restoreIfStale(serial);
+  }
   return { address, serial, alias };
 }

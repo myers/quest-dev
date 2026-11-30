@@ -7,12 +7,20 @@
 import {
   setQuestProtections,
   getQuestProtections,
-  restoreProtectionsSync,
+  getStayOnWhilePluggedIn,
+  setStayOnWhilePluggedIn,
   formatQuestProtections,
   type QuestProtections,
 } from "../utils/quest-protections.js";
 import { execCommand } from "../utils/exec.js";
 import { adbArgs } from "../utils/adb.js";
+import { tryLoadPin } from "../utils/config.js";
+import {
+  readRestoreMarker,
+  writeRestoreMarker,
+  removeRestoreMarker,
+  isMarkerStale,
+} from "../utils/restore-marker.js";
 
 /** Apply protections, returning the provider's rejection message instead of throwing. */
 async function trySetQuestProtections(pin: string, protectionsOn: boolean): Promise<string | null> {
@@ -27,6 +35,12 @@ async function trySetQuestProtections(pin: string, protectionsOn: boolean): Prom
 export class StayAwakeManager {
   private active = false;
   private pin: string | undefined;
+
+  /**
+   * @param serial - device hardware serial. With one, turnOn() leaves a
+   *                 restore marker and turnOff() clears it once verified.
+   */
+  constructor(private readonly serial?: string) {}
 
   /** Whether stay-awake is currently on */
   get isEnabled(): boolean {
@@ -50,6 +64,10 @@ export class StayAwakeManager {
    */
   async turnOn(pin: string): Promise<void> {
     this.pin = pin;
+    // Record stay_on before Meta's API can touch it. An existing marker
+    // (a re-apply, or a dead daemon's) already holds the original value.
+    const prior = this.serial ? readRestoreMarker(this.serial) : null;
+    const stayOn = prior ? prior.stayOnWhilePluggedIn : this.serial ? await getStayOnWhilePluggedIn() : null;
     // GET_PROPERTY is the authority, so a SET_PROPERTY rejection is only fatal
     // when the readback disagrees — re-applying to a headset already in test
     // mode stays idempotent (deploy leans on that) even if the provider
@@ -67,6 +85,15 @@ export class StayAwakeManager {
       );
     }
     this.active = true;
+    if (this.serial) {
+      writeRestoreMarker({
+        serial: this.serial,
+        pid: process.pid,
+        pin,
+        stayOnWhilePluggedIn: stayOn,
+        createdAt: prior?.createdAt ?? new Date().toISOString(),
+      });
+    }
     // Wake screen
     try {
       await execCommand("adb", adbArgs("shell", "input", "keyevent", "KEYCODE_WAKEUP"));
@@ -89,7 +116,8 @@ export class StayAwakeManager {
    *              restarted while the device was left in test mode).
    */
   async turnOff(pin?: string): Promise<void> {
-    const usePin = pin ?? this.pin;
+    const marker = this.serial ? readRestoreMarker(this.serial) : null;
+    const usePin = pin ?? this.pin ?? marker?.pin;
     if (!usePin) {
       throw new Error(
         "No PIN known, cannot restore Quest protections. Pass --pin or save one " +
@@ -106,27 +134,36 @@ export class StayAwakeManager {
         `still in test mode and will not sleep.`,
       );
     }
+    const want = marker?.stayOnWhilePluggedIn;
+    if (want != null && (await getStayOnWhilePluggedIn()) !== want) {
+      await setStayOnWhilePluggedIn(want);
+      const got = await getStayOnWhilePluggedIn();
+      if (got !== want) {
+        throw new Error(`stay_on_while_plugged_in reads ${got}, expected ${want} after restore.`);
+      }
+    }
+    // Only now, with every value read back, is the marker done.
+    if (this.serial) removeRestoreMarker(this.serial);
     this.pin = usePin;
     this.active = false;
     console.log("Stay-awake off — guardian, dialogs, autosleep, proximity on");
   }
 
   /**
-   * Synchronous cleanup for signal handlers. Cannot verify (no await), but
-   * says so out loud when the provider rejects the call instead of exiting
-   * quietly as if the headset had been handed back.
+   * Restore on daemon shutdown, verified. A failure (device gone, PIN
+   * rejected) is reported and leaves the restore marker for the next
+   * connection to act on.
    */
-  cleanupSync(): void {
-    if (!this.pin) return;
-    const error = restoreProtectionsSync(this.pin);
-    if (error) {
+  async cleanup(): Promise<void> {
+    if (!this.active && !(this.serial && readRestoreMarker(this.serial))) return;
+    try {
+      await this.turnOff();
+    } catch (error) {
       console.error(
-        `Failed to restore Quest protections: ${error}. The headset is still in ` +
-        `test mode — run \`quest-dev stay-awake --off\` once the cause is fixed.`,
+        `Failed to restore Quest protections: ${(error as Error).message} The restore ` +
+        `marker stays; the next quest-dev command on this device retries.`,
       );
-      return;
     }
-    this.active = false;
   }
 
   /** Get current protection status */
@@ -137,5 +174,28 @@ export class StayAwakeManager {
   /** Format status for display */
   formatStatus(props: QuestProtections): string {
     return formatQuestProtections(props);
+  }
+}
+
+/**
+ * Restore a headset left in test mode by a process that died without
+ * restoring it: called whenever a command connects to `serial` (adb target
+ * already set) and is not about to turn stay-awake on.
+ */
+export async function restoreIfStale(
+  serial: string,
+): Promise<"none" | "held" | "restored" | "failed"> {
+  const marker = readRestoreMarker(serial);
+  if (!marker) return "none";
+  if (!isMarkerStale(marker)) return "held";
+  console.error(
+    `Quest ${serial} was left in test mode by PID ${marker.pid} (since ${marker.createdAt}); restoring...`,
+  );
+  try {
+    await new StayAwakeManager(serial).turnOff(marker.pin ?? tryLoadPin() ?? undefined);
+    return "restored";
+  } catch (error) {
+    console.error(`Restore failed, marker kept: ${(error as Error).message}`);
+    return "failed";
   }
 }
